@@ -28,6 +28,7 @@ const OWNER_HELP = `Команды владельца:
 /online — кто сейчас в приложении и как долго сидят
 /inbox — последние отзывы
 /errors — ошибки в приложении у пользователей
+/ghkey — ключ для GitHub (итоги после игр)
 /broadcast — рассылка всем пользователям
 
 Чтобы ответить на отзыв, ответьте (свайп влево) на уведомление о нём.`;
@@ -44,6 +45,7 @@ const SCHEMA = [
   'CREATE INDEX IF NOT EXISTS sess_last ON sess (last)',
   'CREATE INDEX IF NOT EXISTS sess_start ON sess (start)',
   'CREATE TABLE IF NOT EXISTS stabs (sid TEXT, tab TEXT, PRIMARY KEY (sid, tab))',
+  'CREATE TABLE IF NOT EXISTS subs (uid INTEGER PRIMARY KEY, acc TEXT, last INTEGER DEFAULT 0, on_ INTEGER DEFAULT 1, soft INTEGER DEFAULT 0, ts INTEGER)',
   'CREATE TABLE IF NOT EXISTS odc (k TEXT PRIMARY KEY, exp INTEGER, body TEXT)',
   'CREATE TABLE IF NOT EXISTS errs (h TEXT PRIMARY KEY, first INTEGER, last INTEGER, n INTEGER DEFAULT 1, msg TEXT, src TEXT, ua TEXT, tab TEXT)'
 ];
@@ -177,7 +179,7 @@ async function notifyOwner(env, d, id, f, copyFrom) {
 async function stats(d, now) {
   const t0 = now - 86400e3, d7 = now - 7 * 86400e3, d30 = now - 30 * 86400e3;
   const q = (sql, ...a) => d.prepare(sql).bind(...a);
-  const [b, a, plat, src, fb] = await d.batch([
+  const [b, a, plat, src, asrc, sb, fb] = await d.batch([
     q(`SELECT COUNT(*) n,
          SUM(first>=?1) nt, SUM(first>=?2) n7,
          SUM(last>=?1) at, SUM(last>=?2) a7, SUM(last>=?3) a30,
@@ -188,6 +190,8 @@ async function stats(d, now) {
          SUM(opens) o FROM app_users`, t0, d7, d30),
     q(`SELECT plat, COUNT(*) n FROM app_users GROUP BY plat ORDER BY n DESC LIMIT 6`),
     q(`SELECT src, COUNT(*) n FROM bot_users WHERE src<>'' GROUP BY src ORDER BY n DESC LIMIT 5`),
+    q(`SELECT src, COUNT(*) n FROM app_users WHERE src<>'' GROUP BY src ORDER BY n DESC LIMIT 8`),
+    q(`SELECT COUNT(*) n, SUM(on_) a FROM subs`),
     q(`SELECT COUNT(*) n, SUM(ts>=?1) n7, AVG(rating) avg, COUNT(rating) nr FROM feedback`, d7)
   ]);
   const B = b.results[0], A = a.results[0], F = fb.results[0], z = v => v || 0;
@@ -214,9 +218,15 @@ async function stats(d, now) {
       .map(r => `• ${names[r.plat] || r.plat}: ${r.n}`).join('\n') + '\n';
   }
   if (src.results.length) {
-    t += `\nОткуда пришли (ссылки t.me/DotaIntellectBot?start=…):\n` + src.results
+    t += `\nОткуда пришли в бота (t.me/DotaIntellectBot?start=…):\n` + src.results
       .map(r => `• ${r.src}: ${r.n}`).join('\n') + '\n';
   }
+  if (asrc.results.length) {
+    t += `\nОткуда открыли приложение (t.me/DotaIntellectBot?startapp=…):\n` + asrc.results
+      .map(r => `• ${r.src}: ${r.n}`).join('\n') + '\n';
+  }
+  const S = sb.results[0];
+  t += `\n🔔 Итоги после игр: включены у ${z(S.a)} из ${z(S.n)}\n`;
   return t;
 }
 
@@ -359,6 +369,10 @@ async function onMessage(msg, env, ctx) {
     return reply(chat, await stats(d, now), false);
   }
   if (isOwner && cmd === '/online') return reply(chat, await online(d, now), false);
+  if (isOwner && cmd === '/ghkey') {
+    if (!env.BOT_TOKEN) return reply(chat, 'Сначала добавьте секрет BOT_TOKEN.', false);
+    return reply(chat, `Ключ для GitHub (итоги после игр):\n\n${await ghKey(env)}\n\nGitHub → репозиторий → Settings → Secrets and variables → Actions → New repository secret. Name: WORKER_KEY, Secret: этот ключ.`, false);
+  }
   if (isOwner && cmd === '/errors') return reply(chat, await errors(d), false);
   if (isOwner && cmd === '/inbox') return reply(chat, await inbox(d), false);
   if (isOwner && cmd === '/reply') {
@@ -451,6 +465,11 @@ async function onCallback(cq, env, ctx) {
     return ans('Спасибо за оценку!');
   }
 
+  if (data === 'unsub') {
+    await d.prepare(`UPDATE subs SET on_=0 WHERE uid=?1`).bind(u.id).run();
+    if (cq.message) ctx.waitUntil(tg(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [[APP_BTN]] } }));
+    return ans('Итоги отключены. Включить снова — в приложении, «Разбор матча» → «Мои игры».');
+  }
   m = data.match(/^bc_(go|no|more):(\d+)$/);
   if (m && isOwner) {
     const id = Number(m[2]);
@@ -602,6 +621,90 @@ async function onAppFeedback(request, env, ctx) {
   return out({ ok: true });
 }
 
+// ---------- итоги после каждой игры ----------
+// Ключ для GitHub Actions, который опрашивает OpenDota и присылает сюда готовые итоги
+async function ghKey(env) { return (await sha256hex('gh:' + env.BOT_TOKEN)).slice(0, 40); }
+const J = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { ...CORS, 'Content-Type': 'application/json' } });
+
+// Подписка из приложения: {init, acc, on, soft}
+async function onSub(request, env) {
+  if (limited(request, 'sub', 10)) return J({ ok: false }, 429);
+  const d = await db(env).catch(() => null);
+  if (!d || !env.BOT_TOKEN) return J({ ok: false, error: 'off' }, 503);
+  let j;
+  try { j = JSON.parse(await request.text()); } catch { return J({ ok: false }, 400); }
+  const user = await checkInit(String(j.init || ''), env.BOT_TOKEN);
+  if (!user || !user.id) return J({ ok: false, error: 'tg' }, 403);
+  if (j.on === false) {
+    await d.prepare(`UPDATE subs SET on_=0 WHERE uid=?1`).bind(user.id).run();
+    return J({ ok: true, on: false });
+  }
+  const acc = String(j.acc || '');
+  if (!/^\d{3,12}$/.test(acc)) return J({ ok: false }, 400);
+  await d.prepare(`INSERT INTO subs (uid, acc, last, on_, soft, ts) VALUES (?1, ?2, 0, 1, ?3, ?4)
+    ON CONFLICT(uid) DO UPDATE SET acc=?2, on_=1, soft=?3, ts=?4, last=CASE WHEN acc=?2 THEN last ELSE 0 END`).bind(user.id, acc, j.soft ? 1 : 0, Date.now()).run();
+  return J({ ok: true, on: true });
+}
+async function onSubState(request, env) {
+  const d = await db(env).catch(() => null);
+  if (!d || !env.BOT_TOKEN) return J({ on: false });
+  let j;
+  try { j = JSON.parse(await request.text()); } catch { return J({ on: false }); }
+  const user = await checkInit(String(j.init || ''), env.BOT_TOKEN);
+  if (!user || !user.id) return J({ on: false });
+  const s = await d.prepare(`SELECT acc, on_ FROM subs WHERE uid=?1`).bind(user.id).first();
+  return J({ on: !!(s && s.on_), acc: s && s.acc });
+}
+// Для GitHub Actions: список подписок и отправка итогов
+async function onGH(request, url, env) {
+  const d = await db(env).catch(() => null);
+  if (!d || !env.BOT_TOKEN) return J({ ok: false }, 503);
+  if (request.headers.get('X-Key') !== await ghKey(env)) return J({ ok: false }, 403);
+  if (url.pathname === '/gh/subs') {
+    const r = await d.prepare(`SELECT uid, acc, last, soft FROM subs WHERE on_=1 ORDER BY ts DESC LIMIT 2000`).all();
+    return J({ ok: true, subs: r.results });
+  }
+  if (url.pathname === '/gh/notify' && request.method === 'POST') {
+    const j = await request.json();
+    let sent = 0, failed = 0;
+    for (const it of (j.items || []).slice(0, 40)) {
+      const uid = Number(it.uid), last = Number(it.last) || 0;
+      if (!uid) continue;
+      if (it.text) {
+        const res = await tg(env, 'sendMessage', { chat_id: uid, text: String(it.text).slice(0, 1500), reply_markup: { inline_keyboard: [
+          [{ text: '🔍 Открыть разбор', web_app: { url: APP + '#m=' + last } }],
+          [{ text: '🔕 Отключить итоги', callback_data: 'unsub' }]
+        ] } });
+        if (res.ok) sent++;
+        else { failed++; if (/blocked|deactivated|not found/i.test(res.description || '')) await d.prepare(`UPDATE subs SET on_=0 WHERE uid=?1`).bind(uid).run(); }
+      }
+      if (last) await d.prepare(`UPDATE subs SET last=?2 WHERE uid=?1 AND last<?2`).bind(uid, last).run();
+    }
+    return J({ ok: true, sent, failed });
+  }
+  return J({ ok: false }, 404);
+}
+
+// Картинка-итог: приложение присылает картинку, бот кладёт её человеку в чат — оттуда её легко переслать друзьям
+async function onCard(request, env) {
+  if (limited(request, 'card', 6)) return J({ ok: false, error: 'limit' }, 429);
+  if (!env.BOT_TOKEN) return J({ ok: false, error: 'off' }, 503);
+  let j;
+  try { j = JSON.parse(await request.text()); } catch { return J({ ok: false }, 400); }
+  const user = await checkInit(String(j.init || ''), env.BOT_TOKEN);
+  if (!user || !user.id) return J({ ok: false, error: 'tg' }, 403);
+  const m = String(j.img || '').match(/^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=]+)$/);
+  if (!m || m[2].length > 1400000) return J({ ok: false }, 400);
+  const bin = Uint8Array.from(atob(m[2]), c => c.charCodeAt(0));
+  const fd = new FormData();
+  fd.append('chat_id', String(user.id));
+  fd.append('photo', new Blob([bin], { type: 'image/' + m[1] }), 'itog.' + (m[1] === 'png' ? 'png' : 'jpg'));
+  fd.append('caption', (String(j.caption || '').slice(0, 600) + '\n\nКто ты в своей последней игре? 👉 t.me/DotaIntellectBot?startapp=card').trim());
+  fd.append('reply_markup', JSON.stringify({ inline_keyboard: [[{ text: '⚔️ Узнать, кто ты', url: 'https://t.me/DotaIntellectBot?startapp=card' }]] }));
+  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendPhoto`, { method: 'POST', body: fd }).then(x => x.json()).catch(e => ({ ok: false, description: String(e) }));
+  return J({ ok: !!r.ok, error: r.ok ? undefined : 'tg_send' }, r.ok ? 200 : 502);
+}
+
 // Ошибки JavaScript с телефонов: {m, src, l, ua, tab}
 async function onErr(request, env) {
   if (limited(request, 'err', 10)) return new Response('slow', { status: 429, headers: CORS });
@@ -658,6 +761,14 @@ async function onOD(request, url, env, ctx) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/gh/')) return onGH(request, url, env).catch(() => J({ ok: false }, 500));
+    if (url.pathname === '/sub' || url.pathname === '/substate' || url.pathname === '/card') {
+      if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
+      if (request.method === 'POST') {
+        const h = url.pathname === '/sub' ? onSub(request, env) : url.pathname === '/card' ? onCard(request, env) : onSubState(request, env);
+        return h.catch(() => J({ ok: false }, 500));
+      }
+    }
     if (url.pathname.startsWith('/od/')) {
       if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
       if (request.method === 'GET') return onOD(request, url, env, ctx).catch(() => new Response('err', { status: 502, headers: CORS }));
