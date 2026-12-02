@@ -27,6 +27,7 @@ const OWNER_HELP = `Команды владельца:
 /stats — статистика
 /online — кто сейчас в приложении и как долго сидят
 /inbox — последние отзывы
+/errors — ошибки в приложении у пользователей
 /broadcast — рассылка всем пользователям
 
 Чтобы ответить на отзыв, ответьте (свайп влево) на уведомление о нём.`;
@@ -42,7 +43,9 @@ const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS sess (id TEXT PRIMARY KEY, uid TEXT, start INTEGER, last INTEGER, pings INTEGER DEFAULT 1)',
   'CREATE INDEX IF NOT EXISTS sess_last ON sess (last)',
   'CREATE INDEX IF NOT EXISTS sess_start ON sess (start)',
-  'CREATE TABLE IF NOT EXISTS stabs (sid TEXT, tab TEXT, PRIMARY KEY (sid, tab))'
+  'CREATE TABLE IF NOT EXISTS stabs (sid TEXT, tab TEXT, PRIMARY KEY (sid, tab))',
+  'CREATE TABLE IF NOT EXISTS odc (k TEXT PRIMARY KEY, exp INTEGER, body TEXT)',
+  'CREATE TABLE IF NOT EXISTS errs (h TEXT PRIMARY KEY, first INTEGER, last INTEGER, n INTEGER DEFAULT 1, msg TEXT, src TEXT, ua TEXT, tab TEXT)'
 ];
 let ready = false;
 async function db(env) {
@@ -356,6 +359,7 @@ async function onMessage(msg, env, ctx) {
     return reply(chat, await stats(d, now), false);
   }
   if (isOwner && cmd === '/online') return reply(chat, await online(d, now), false);
+  if (isOwner && cmd === '/errors') return reply(chat, await errors(d), false);
   if (isOwner && cmd === '/inbox') return reply(chat, await inbox(d), false);
   if (isOwner && cmd === '/reply') {
     const m = msg.text.match(/^\/reply(?:@\w+)?\s+#?(\d+)\s+([\s\S]+)/);
@@ -467,45 +471,102 @@ async function onCallback(cq, env, ctx) {
 }
 
 // ---------- запросы из приложения ----------
-// Отметка открытия: {u: "tg123" или "w<случайный id>", p: платформа, s: источник}
+// ---------- защита от накрутки ----------
+// Лимит запросов с одного IP (в памяти воркера, грубо, но бесплатно)
+const RL = new Map();
+function limited(request, kind, perMin) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'x';
+  const k = kind + ':' + ip, now = Date.now();
+  let e = RL.get(k);
+  if (!e || now - e.t > 60e3) { e = { t: now, n: 0 }; RL.set(k, e); }
+  e.n++;
+  if (RL.size > 5000) RL.clear();
+  return e.n > perMin;
+}
+// Дневные счётчики для анонимов из браузера (чтобы спам не съел лимит записей D1)
+const dayKey = k => k + ':' + new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
+async function dayCount(d, k) { return Number(await d.prepare(`SELECT v FROM meta WHERE k=?1`).bind(dayKey(k)).first('v')) || 0; }
+async function dayInc(d, k) {
+  await d.prepare(`INSERT INTO meta (k, v) VALUES (?1, '1') ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1`).bind(dayKey(k)).run();
+}
+const CAP = { wnew: 3000, wsess: 20000, wfb: 30, wfbNotify: 10, err: 500 };
+// Кто прислал запрос: пользователь Telegram (подпись проверена) или аноним из браузера.
+// null — запрос поддельный.
+async function appUser(j, env) {
+  if (env.BOT_TOKEN && j.init) {
+    const user = await checkInit(String(j.init), env.BOT_TOKEN);
+    return user && user.id ? { id: 'tg' + user.id, user } : null;
+  }
+  const u = String(j.u || '');
+  if (/^w[a-z0-9]{8,24}$/.test(u)) return { id: u, anon: true };
+  // Без токена бота подпись проверить нечем — принимаем как раньше
+  if (!env.BOT_TOKEN && /^tg\d{1,15}$/.test(u)) return { id: u };
+  return null;
+}
+const bad = () => new Response('bad', { status: 400, headers: CORS });
+
+// Отметка открытия: {init: подпись Telegram или u: "w<случайный id>", p: платформа, s: источник}
 async function onOpen(request, env) {
+  if (limited(request, 'open', 20)) return new Response('slow', { status: 429, headers: CORS });
   const d = await db(env).catch(() => null);
   if (!d) return new Response('no db', { headers: CORS });
   let j;
-  try { j = JSON.parse(await request.text()); } catch { return new Response('bad', { status: 400, headers: CORS }); }
-  const u = String(j.u || '');
-  if (!/^(tg\d{1,15}|w[a-z0-9]{8,24})$/.test(u)) return new Response('bad', { status: 400, headers: CORS });
+  try { j = JSON.parse(await request.text()); } catch { return bad(); }
+  const who_ = await appUser(j, env);
+  if (!who_) return bad();
+  const u = who_.id;
   const p = String(j.p || 'unknown').replace(/[^\w]/g, '').slice(0, 16) || 'unknown';
   const s = String(j.s || '').replace(/[^\w-]/g, '').slice(0, 32);
   const now = Date.now();
-  await d.prepare(`INSERT INTO app_users (id, first, last, plat, src, opens) VALUES (?1, ?2, ?2, ?3, ?4, 1)
-    ON CONFLICT(id) DO UPDATE SET last=?2, plat=?3, opens=opens+1`).bind(u, now, p, s).run();
+  const old = await d.prepare(`SELECT last FROM app_users WHERE id=?1`).bind(u).first('last');
+  if (old == null) {
+    if (who_.anon) {
+      if (await dayCount(d, 'wnew') >= CAP.wnew) return new Response('cap', { headers: CORS });
+      await dayInc(d, 'wnew');
+    }
+    await d.prepare(`INSERT OR IGNORE INTO app_users (id, first, last, plat, src, opens) VALUES (?1, ?2, ?2, ?3, ?4, 1)`).bind(u, now, p, s).run();
+  } else if (now - old > 60e3) {
+    await d.prepare(`UPDATE app_users SET last=?2, plat=?3, opens=opens+1 WHERE id=?1`).bind(u, now, p).run();
+  }
   return new Response('ok', { headers: CORS });
 }
 
 // Пульс приложения: {s: id захода, u: id пользователя, t: вкладка}
 async function onPing(request, env) {
+  if (limited(request, 'ping', 60)) return new Response('slow', { status: 429, headers: CORS });
   const d = await db(env).catch(() => null);
   if (!d) return new Response('no db', { headers: CORS });
   let j;
-  try { j = JSON.parse(await request.text()); } catch { return new Response('bad', { status: 400, headers: CORS }); }
-  const sid = String(j.s || ''), u = String(j.u || ''), tab = String(j.t || '');
-  if (!/^[a-z0-9]{8,32}$/.test(sid) || !/^(tg\d{1,15}|w[a-z0-9]{8,24})$/.test(u)) return new Response('bad', { status: 400, headers: CORS });
-  const now = Date.now();
-  const st = [d.prepare(`INSERT INTO sess (id, uid, start, last) VALUES (?1, ?2, ?3, ?3)
-    ON CONFLICT(id) DO UPDATE SET last=?3, pings=pings+1 WHERE uid=?2 AND last>?3-600000`).bind(sid, u, now)];
-  if (/^[a-z]{2,8}$/.test(tab)) st.push(d.prepare(`INSERT OR IGNORE INTO stabs (sid, tab) VALUES (?1, ?2)`).bind(sid, tab));
+  try { j = JSON.parse(await request.text()); } catch { return bad(); }
+  const sid = String(j.s || ''), tab = String(j.t || '');
+  if (!/^[a-z0-9]{8,32}$/.test(sid)) return bad();
+  const who_ = await appUser(j, env);
+  if (!who_) return bad();
+  const u = who_.id, now = Date.now();
+  const cur = await d.prepare(`SELECT uid, last FROM sess WHERE id=?1`).bind(sid).first();
+  const st = [];
+  if (!cur) {
+    if (who_.anon) {
+      if (await dayCount(d, 'wsess') >= CAP.wsess) return new Response('cap', { headers: CORS });
+      st.push(d.prepare(`INSERT INTO meta (k, v) VALUES (?1, '1') ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1`).bind(dayKey('wsess')));
+    }
+    st.push(d.prepare(`INSERT OR IGNORE INTO sess (id, uid, start, last) VALUES (?1, ?2, ?3, ?3)`).bind(sid, u, now));
+  } else if (cur.uid === u && now - cur.last > 20e3 && now - cur.last < 600e3) {
+    st.push(d.prepare(`UPDATE sess SET last=?2, pings=pings+1 WHERE id=?1`).bind(sid, now));
+  } else if (cur.uid !== u) return bad();
+  if (/^[a-z]{2,8}$/.test(tab) && (st.length || cur)) st.push(d.prepare(`INSERT OR IGNORE INTO stabs (sid, tab) VALUES (?1, ?2)`).bind(sid, tab));
   if (Math.random() < 0.002) {
     const old = now - 90 * 86400e3;
     st.push(d.prepare(`DELETE FROM stabs WHERE sid IN (SELECT id FROM sess WHERE last<?1)`).bind(old));
     st.push(d.prepare(`DELETE FROM sess WHERE last<?1`).bind(old));
   }
-  await d.batch(st);
+  if (st.length) await d.batch(st);
   return new Response('ok', { headers: CORS });
 }
 
 // Отзыв из приложения: {init: Telegram.WebApp.initData, u: id браузера, r: 1-5, tags: [...], t: текст}
 async function onAppFeedback(request, env, ctx) {
+  if (limited(request, 'fb', 5)) return new Response(JSON.stringify({ ok: false, error: 'limit' }), { status: 429, headers: { ...CORS, 'Content-Type': 'application/json' } });
   const d = await db(env).catch(() => null);
   const out = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { ...CORS, 'Content-Type': 'application/json' } });
   if (!d) return out({ ok: false, error: 'no db' }, 503);
@@ -522,25 +583,89 @@ async function onAppFeedback(request, env, ctx) {
   if (user && user.id) {
     uid = String(user.id); chat = user.id; name = who(user);
   } else {
+    if (j.init && env.BOT_TOKEN) return out({ ok: false }, 400); // подпись не сошлась
     uid = String(j.u || '');
     if (!/^w[a-z0-9]{8,24}$/.test(uid)) return out({ ok: false }, 400);
     name = 'без Telegram (браузер)';
   }
   if (await tooMany(d, uid)) return out({ ok: false, error: 'limit' }, 429);
+  let notify = true;
+  if (!chat) {
+    const n = await dayCount(d, 'wfb');
+    if (n >= CAP.wfb) return out({ ok: false, error: 'limit' }, 429);
+    await dayInc(d, 'wfb');
+    notify = n < CAP.wfbNotify;
+  }
   const f = { uid, chat, name, src: 'app', rating, tags, text };
   const id = await saveFeedback(d, f);
-  ctx.waitUntil(notifyOwner(env, d, id, f));
+  if (notify) ctx.waitUntil(notifyOwner(env, d, id, f));
   return out({ ok: true });
+}
+
+// Ошибки JavaScript с телефонов: {m, src, l, ua, tab}
+async function onErr(request, env) {
+  if (limited(request, 'err', 10)) return new Response('slow', { status: 429, headers: CORS });
+  const d = await db(env).catch(() => null);
+  if (!d) return new Response('no db', { headers: CORS });
+  let j;
+  try { j = JSON.parse(await request.text()); } catch { return bad(); }
+  const msg = String(j.m || '').slice(0, 300), src = String(j.src || '').slice(0, 80);
+  if (!msg) return bad();
+  if (await dayCount(d, 'err') >= CAP.err) return new Response('cap', { headers: CORS });
+  const h = (await sha256hex(msg + '|' + src + '|' + (j.l || 0))).slice(0, 24), now = Date.now();
+  await d.batch([
+    d.prepare(`INSERT INTO errs (h, first, last, n, msg, src, ua, tab) VALUES (?1, ?2, ?2, 1, ?3, ?4, ?5, ?6)
+      ON CONFLICT(h) DO UPDATE SET last=?2, n=n+1, ua=?5, tab=?6`).bind(h, now, msg, src + ':' + (Number(j.l) || 0), String(j.ua || '').slice(0, 160), String(j.tab || '').slice(0, 10)),
+    d.prepare(`INSERT INTO meta (k, v) VALUES (?1, '1') ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1`).bind(dayKey('err'))
+  ]);
+  return new Response('ok', { headers: CORS });
+}
+async function errors(d) {
+  const r = await d.prepare(`SELECT * FROM errs WHERE last>?1 ORDER BY n DESC, last DESC LIMIT 10`).bind(Date.now() - 7 * 86400e3).all();
+  if (!r.results.length) return '✅ За 7 дней ошибок у пользователей не было.';
+  return '🐞 Ошибки за 7 дней (частые сверху):\n\n' + r.results.map(e =>
+    `×${e.n} · последняя ${msk(e.last)}${e.tab ? ' · вкладка ' + e.tab : ''}\n${e.msg}\n${e.src}\n${(e.ua.match(/(iPhone|Android[^;)]*|Windows|Mac OS X|Telegram[^ ]*)/) || [''])[0]}`
+  ).join('\n\n').slice(0, 4000);
+}
+
+// Запасной путь к OpenDota (если у телефона не вышло напрямую). Ответы кэшируются в D1:
+// разобранный матч — на сутки, остальное — на 5–10 минут.
+async function onOD(request, url, env, ctx) {
+  const path = url.pathname.slice(4);
+  if (!/^(matches\/\d{6,12}|players\/\d{1,12}(\/recentMatches)?)$/.test(path)) return bad();
+  const d = await db(env).catch(() => null), now = Date.now();
+  const hdr = x => ({ ...CORS, 'Content-Type': 'application/json', 'X-Cache': x });
+  if (d) {
+    const c = await d.prepare(`SELECT body, exp FROM odc WHERE k=?1`).bind(path).first();
+    if (c && c.exp > now) return new Response(c.body, { headers: hdr('hit') });
+  }
+  if (limited(request, 'od', 30)) return new Response('slow', { status: 429, headers: CORS });
+  const r = await fetch('https://api.opendota.com/api/' + path, { headers: { 'User-Agent': 'dota-intellect' } });
+  const body = await r.text();
+  if (r.ok && d && body.length < 1500000) {
+    let ttl = 300e3;
+    if (path.startsWith('matches/')) ttl = body.includes('"obs_log"') ? 86400e3 : 600e3;
+    ctx.waitUntil(d.batch([
+      d.prepare(`INSERT INTO odc (k, exp, body) VALUES (?1, ?2, ?3) ON CONFLICT(k) DO UPDATE SET exp=?2, body=?3`).bind(path, now + ttl, body),
+      d.prepare(`DELETE FROM odc WHERE exp<?1`).bind(now - 86400e3)
+    ]).catch(() => {}));
+  }
+  return new Response(body, { status: r.status, headers: hdr('miss') });
 }
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.pathname === '/open' || url.pathname === '/fb' || url.pathname === '/ping') {
+    if (url.pathname.startsWith('/od/')) {
+      if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
+      if (request.method === 'GET') return onOD(request, url, env, ctx).catch(() => new Response('err', { status: 502, headers: CORS }));
+    }
+    if (url.pathname === '/open' || url.pathname === '/fb' || url.pathname === '/ping' || url.pathname === '/err') {
       if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
       if (request.method === 'POST') {
         const h = url.pathname === '/open' ? onOpen(request, env)
-          : url.pathname === '/ping' ? onPing(request, env) : onAppFeedback(request, env, ctx);
+          : url.pathname === '/ping' ? onPing(request, env)
+          : url.pathname === '/err' ? onErr(request, env) : onAppFeedback(request, env, ctx);
         return h.catch(() => new Response('err', { status: 500, headers: CORS }));
       }
     }
