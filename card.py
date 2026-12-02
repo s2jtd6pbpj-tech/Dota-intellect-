@@ -1,6 +1,6 @@
 """Картинка-итог для уведомления после игры (рисуется в GitHub Actions).
 
-Победа на герое с арканой — арт арканы (картинка предмета с Торговой площадки Steam).
+Герой с арканой — всегда арт арканы (неважно, есть ли она у игрока и выиграл ли он) (картинка предмета с Торговой площадки Steam).
 Иначе — большой рендер героя с сайта Dota 2, а если и он не скачался — портрет из папки h/.
 """
 import io, json, math, os, random, urllib.parse, urllib.request
@@ -131,7 +131,7 @@ def render(short, hero_name, win, kda, duration, verdict_kind, verdict_label, se
     for y in range(H):  # ледяной градиент
         t = y / H
         g.line([(0, y), (W, y)], fill=(int(8 + 10 * t), int(16 + 30 * t), int(26 + 46 * t)))
-    arc, arc_name = arcana_art(short) if win else (None, None)
+    arc, arc_name = arcana_art(short)  # аркана всегда, если она есть у героя
     art = arc or hero_art(short)
     ah = 760
     if art is not None:
@@ -161,8 +161,6 @@ def render(short, hero_name, win, kda, duration, verdict_kind, verdict_label, se
                 glow = Image.new("RGBA", (W, ah), (0, 0, 0, 0))
                 ImageDraw.Draw(glow).ellipse((140, 80, W - 140, ah - 20), fill=acc + (70,))
                 bg.paste(glow.filter(ImageFilter.GaussianBlur(100)), (0, 0), glow.filter(ImageFilter.GaussianBlur(100)))
-            if not win:
-                a = Image.blend(a, Image.new("RGBA", a.size, (20, 20, 28, 255)).convert(a.mode), 0.25) if a.mode == "RGBA" else a
             bg.paste(a, (0, 0), a if a.mode == "RGBA" else None)
     # затемнение снизу картинки, чтобы текст читался
     fade = Image.new("L", (1, H))
