@@ -7,7 +7,13 @@
 Ключ не нужен: GitHub сам выдаёт подписанный токен (OIDC), бот проверяет, что он из этого репозитория.
 WORKER_KEY (из /ghkey) — запасной вариант.
 """
-import json, math, os, sys, time, urllib.request, urllib.error
+import base64, json, math, os, sys, time, urllib.request, urllib.error
+
+try:
+    import card  # картинка-итог; без Pillow просто шлём текст
+except Exception as e:
+    card = None
+    print("картинки выключены:", e)
 
 WORKER = os.environ.get("WORKER_URL", "https://dota-intellect-bot.y2nhwvnfr5.workers.dev").rstrip("/")
 KEY = os.environ.get("WORKER_KEY", "").strip()
@@ -127,7 +133,9 @@ def main():
         return
     subs = data["subs"]
     print("подписок:", len(subs))
-    heroes = {h["id"]: h["localized_name"] for h in (od("heroes") or [])}
+    hl = od("heroes") or []
+    heroes = {h["id"]: h["localized_name"] for h in hl}
+    shorts = {h["id"]: h.get("name", "").replace("npc_dota_hero_", "") for h in hl}
     out = []
     for s in subs:
         if calls >= MAX_CALLS:
@@ -166,10 +174,25 @@ def main():
                 f"{verdict}\n")
         if best and best is not me:
             text += f"\nЛучший в твоей команде: {best.get('personaname') or 'аноним'} ({heroes.get(best.get('hero_id'), '')})"
-        out.append({"uid": s["uid"], "last": mid, "text": text})
+        item = {"uid": s["uid"], "last": mid, "text": text}
+        if card:
+            try:
+                if me.get("_top"):
+                    kind, lab = "top", L(me["_top"])
+                elif me.get("_bot"):
+                    kind, lab = "bot", L(me["_bot"])
+                else:
+                    kind, lab = "mid", f"{team.index(me) + 1}-й из {len(team)}"
+                jpg = card.render(shorts.get(me.get("hero_id"), ""), hero, win,
+                                  f"{me.get('kills')}/{me.get('deaths')}/{me.get('assists')}",
+                                  mmss(m.get("duration")), kind, lab, mid)
+                item["photo"] = base64.b64encode(jpg).decode()
+            except Exception as e:
+                print("картинка не получилась:", e)
+        out.append(item)
     sent = 0
-    for i in range(0, len(out), 35):
-        r = req(WORKER + "/gh/notify", data=json.dumps({"items": out[i:i + 35]}).encode(),
+    for i in range(0, len(out), 8):
+        r = req(WORKER + "/gh/notify", data=json.dumps({"items": out[i:i + 8]}).encode(),
                 headers={**hdr, "Content-Type": "application/json"})
         sent += (r or {}).get("sent", 0)
     print("итогов отправлено:", sent, "обновлено записей:", len(out), "запросов к OpenDota:", calls)

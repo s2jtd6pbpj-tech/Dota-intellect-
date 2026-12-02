@@ -13,6 +13,7 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
+      - run: pip install --quiet pillow || true
       - run: python3 poll.py
         env:
           WORKER_KEY: ${{ secrets.WORKER_KEY }}

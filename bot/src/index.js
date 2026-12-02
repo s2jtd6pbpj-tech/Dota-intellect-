@@ -695,10 +695,22 @@ async function onGH(request, url, env) {
       const uid = Number(it.uid), last = Number(it.last) || 0;
       if (!uid) continue;
       if (it.text) {
-        const res = await tg(env, 'sendMessage', { chat_id: uid, text: String(it.text).slice(0, 1500), reply_markup: { inline_keyboard: [
+        const kb = { inline_keyboard: [
           [{ text: '🔍 Открыть разбор', web_app: { url: APP + '#m=' + last } }],
           [{ text: '🔕 Отключить итоги', callback_data: 'unsub' }]
-        ] } });
+        ] };
+        let res = { ok: false };
+        // Картинка-итог (рисует GitHub): если не ушла — отправляем просто текст
+        if (typeof it.photo === 'string' && it.photo.length < 1400000 && /^[A-Za-z0-9+/=]+$/.test(it.photo)) {
+          const fd = new FormData();
+          fd.append('chat_id', String(uid));
+          fd.append('photo', new Blob([Uint8Array.from(atob(it.photo), c => c.charCodeAt(0))], { type: 'image/jpeg' }), 'itog.jpg');
+          fd.append('caption', String(it.text).slice(0, 1000));
+          fd.append('reply_markup', JSON.stringify(kb));
+          res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendPhoto`, { method: 'POST', body: fd }).then(x => x.json()).catch(e => ({ ok: false, description: String(e) }));
+        }
+        if (!res.ok && !/blocked|deactivated|not found/i.test(res.description || ''))
+          res = await tg(env, 'sendMessage', { chat_id: uid, text: String(it.text).slice(0, 1500), reply_markup: kb });
         if (res.ok) sent++;
         else { failed++; if (/blocked|deactivated|not found/i.test(res.description || '')) await d.prepare(`UPDATE subs SET on_=0 WHERE uid=?1`).bind(uid).run(); }
       }
