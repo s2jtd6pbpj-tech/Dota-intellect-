@@ -142,136 +142,153 @@ def grade(im, tint, amount):
     return Image.blend(im, col, amount)
 
 
+FONTS = os.path.join(HERE, "fonts")
+
+
+def vfont(name, size, weight):
+    """Шрифты лежат в репозитории (fonts/, лицензия OFL): Montserrat и Lora Italic."""
+    try:
+        f = ImageFont.truetype(os.path.join(FONTS, name), size)
+        try:
+            f.set_variation_by_axes([weight])
+        except Exception:
+            pass
+        return f
+    except Exception:
+        return font(size, weight >= 600)
+
+
+def spaced(d, xy, text, f, fill, track, anchor="l"):
+    """Текст с разрядкой; anchor: l — от левого края, m — по центру."""
+    w = sum(d.textlength(c, font=f) for c in text) + track * (len(text) - 1)
+    x, y = xy
+    if anchor == "m":
+        x -= w / 2
+    for c in text:
+        d.text((x, y), c, font=f, fill=fill, anchor="ls")
+        x += d.textlength(c, font=f) + track
+    return w
+
+
+def dominant(im):
+    """Приглушённый главный цвет арта — для тонких акцентов."""
+    q = im.convert("RGB").resize((64, 64)).quantize(6)
+    pal = q.getpalette()
+    cnt = sorted(q.getcolors(), reverse=True)
+    best = None
+    for n, i in cnt:
+        r, g, b = pal[i * 3:i * 3 + 3]
+        sat = max(r, g, b) - min(r, g, b)
+        if sat > 40 and max(r, g, b) > 70:
+            best = (r, g, b)
+            break
+    r, g, b = best or (200, 200, 210)
+    m = (r + g + b) / 3
+    return tuple(int(min(255, (c * 0.55 + m * 0.45) * 1.25)) for c in (r, g, b))
+
+
 def render(short, hero_name, win, kda, duration, verdict_kind, verdict_label, seed=0):
-    """verdict_kind: 'top' | 'bot' | 'mid'. Возвращает JPEG (bytes)."""
+    """Тёмная «аурная» картинка: монохромный текст, арт задаёт настроение.
+    verdict_kind: 'top' | 'bot' | 'mid'. Возвращает JPEG (bytes)."""
     rnd = random.Random(seed)
     W, H = 1080, 1350
-    ice, ice2, red, gold = (127, 212, 255), (205, 238, 255), (255, 105, 105), (255, 207, 110)
-    acc = ice if win else red
-    mood = (60, 150, 255) if win else (230, 60, 70)
+    white, soft, dim = (244, 240, 234), (200, 196, 190), (150, 146, 142)
 
-    # 1) своя картинка из папки art/ (туда кладём арты арканы и любые красивые арты),
-    # 2) официальный большой рендер героя Valve, 3) маленький портрет из h/.
-    # Иконки аркан с Торговой площадки не берём: они 512 px и на весь экран выходят мыльными.
     arc_name = None
     art = custom_art(short)
     if art is not None and short in ARCANA:
         arc_name = ARCANA[short]
     if art is None:
         art = hero_art(short)
+    tone = dominant(art) if art is not None else (190, 190, 200)
 
-    # 1) фон: глубокий градиент + большое цветное свечение
-    bg = Image.new("RGB", (W, H), (5, 9, 16))
-    glow = Image.new("RGB", (W, H), (0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    gd.ellipse((-200, -150, W + 200, H * 0.75), fill=tuple(int(c * 0.55) for c in mood))
-    gd.ellipse((W * 0.45, H * 0.05, W * 1.3, H * 0.55), fill=(int(mood[0] * 0.35 + 60), int(mood[1] * 0.35 + 40), int(mood[2] * 0.35 + 50)))
-    bg = Image.blend(bg, glow.filter(ImageFilter.GaussianBlur(160)), 0.9)
-
-    # 2) арт на всю картинку
+    bg = Image.new("RGB", (W, H), (6, 6, 8))
     if art is not None:
-        transparent = art.getchannel("A").getextrema()[0] < 250
-        if transparent:  # рендер без фона: крупно, с подсветкой контура
+        if art.getchannel("A").getextrema()[0] < 250:  # рендер без фона
             a = art.copy()
-            sc = max(W * 1.05 / a.width, H * 0.78 / a.height)
+            sc = max(W * 1.05 / a.width, H * 0.8 / a.height)
             a = a.resize((round(a.width * sc), round(a.height * sc)), Image.LANCZOS)
-            x, y = (W - a.width) // 2, int(H * 0.04)
-            rim = Image.new("RGBA", a.size, mood + (0,))
-            rim.putalpha(a.getchannel("A").filter(ImageFilter.GaussianBlur(40)).point(lambda v: int(v * 0.9)))
-            bg.paste(rim, (x, y), rim)
-            bg.paste(a, (x, y), a)
+            halo = Image.new("RGB", (W, H), (0, 0, 0))
+            ImageDraw.Draw(halo).ellipse((W * 0.1, H * 0.05, W * 0.9, H * 0.6), fill=tuple(int(c * 0.35) for c in tone))
+            bg = Image.blend(bg, halo.filter(ImageFilter.GaussianBlur(150)), 1.0)
+            bg.paste(a, ((W - a.width) // 2, int(H * 0.03)), a)
         else:
-            a = cover(art.convert("RGB"), W, int(H * 0.82))
-            bg.paste(a, (0, 0))
-    bg = grade(bg, mood, 0.22)
+            bg.paste(cover(art.convert("RGB"), W, int(H * 0.85)), (0, 0))
+    # приглушаем: меньше насыщенности, темнее, контрастнее — «киношный» вид
+    gray = bg.convert("L").convert("RGB")
+    bg = Image.blend(bg, gray, 0.35)
+    bg = bg.point(lambda v: int(255 * ((v / 255) ** 1.25) * 0.92))
 
-    # 3) лучи света сверху
-    rays = Image.new("L", (W, H), 0)
-    rd = ImageDraw.Draw(rays)
-    for _ in range(5):
-        x0 = rnd.uniform(-100, W * 0.8)
-        w0 = rnd.uniform(40, 120)
-        rd.polygon([(x0, -10), (x0 + w0, -10), (x0 + w0 + 520, H * 0.8), (x0 + 340, H * 0.8)], fill=rnd.randint(25, 55))
-    rays = rays.filter(ImageFilter.GaussianBlur(45))
-    bg = Image.composite(Image.new("RGB", (W, H), (220, 238, 255)), bg, rays)
+    # мягкий свет сверху
+    light = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(light).ellipse((W * 0.15, -H * 0.35, W * 0.85, H * 0.25), fill=60)
+    bg = Image.composite(Image.new("RGB", (W, H), (255, 250, 240)), bg, light.filter(ImageFilter.GaussianBlur(160)))
 
-    # 4) туман и затемнение к низу (под текст)
-    fog = Image.new("L", (1, H))
+    # плавный уход в чёрное снизу
+    fade = Image.new("L", (1, H))
     for y in range(H):
-        t = (y - H * 0.42) / (H * 0.40)
-        fog.putpixel((0, y), int(255 * max(0.0, min(1.0, t)) ** 1.3))
-    fog = fog.resize((W, H))
-    bottom = Image.new("RGB", (W, H), (6, 11, 19))
-    bg = Image.composite(bottom, bg, fog)
-    mist = Image.new("L", (W, H), 0)
-    md = ImageDraw.Draw(mist)
-    for _ in range(14):
-        cx, cy = rnd.uniform(-100, W + 100), rnd.uniform(H * 0.45, H * 0.7)
-        rx, ry = rnd.uniform(200, 420), rnd.uniform(40, 90)
-        md.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=rnd.randint(20, 45))
-    mist = mist.filter(ImageFilter.GaussianBlur(50))
-    bg = Image.composite(Image.new("RGB", (W, H), tuple(min(255, c + 90) for c in mood)), bg, mist)
+        t = (y - H * 0.38) / (H * 0.42)
+        fade.putpixel((0, y), int(255 * max(0.0, min(1.0, t)) ** 1.15))
+    bg = Image.composite(Image.new("RGB", (W, H), (6, 6, 8)), bg, fade.resize((W, H)))
 
-    # 5) виньетка
+    # затемнение сверху, чтобы подпись арканы читалась
+    top = Image.new("L", (1, H))
+    for y in range(H):
+        top.putpixel((0, y), int(170 * max(0.0, 1 - y / 220) ** 1.5))
+    bg = Image.composite(Image.new("RGB", (W, H), (6, 6, 8)), bg, top.resize((W, H)))
+
+    # виньетка
     vig = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(vig).ellipse((-W * 0.25, -H * 0.2, W * 1.25, H * 1.15), fill=255)
-    vig = vig.filter(ImageFilter.GaussianBlur(140))
-    bg = Image.composite(bg, Image.new("RGB", (W, H), (0, 0, 0)), vig)
+    ImageDraw.Draw(vig).ellipse((-W * 0.3, -H * 0.2, W * 1.3, H * 1.2), fill=255)
+    bg = Image.composite(bg, Image.new("RGB", (W, H), (0, 0, 0)), vig.filter(ImageFilter.GaussianBlur(160)))
 
-    # 6) снег-боке: дальние размытые и ближние чёткие
-    for blur, n, rr in ((6, 18, (6, 16)), (0, 60, (1.5, 4))):
-        lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ld = ImageDraw.Draw(lay)
-        for _ in range(n):
-            x, y, r = rnd.uniform(0, W), rnd.uniform(0, H), rnd.uniform(*rr)
-            ld.ellipse((x - r, y - r, x + r, y + r), fill=(235, 246, 255, rnd.randint(50, 150)))
-        if blur:
-            lay = lay.filter(ImageFilter.GaussianBlur(blur))
-        bg.paste(lay, (0, 0), lay)
-
-    # 7) зерно
-    noise = Image.effect_noise((W, H), 18).convert("RGB")
-    bg = Image.blend(bg, noise, 0.035)
+    # пыль в воздухе
+    dust = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    dd = ImageDraw.Draw(dust)
+    for _ in range(45):
+        x, y, r = rnd.uniform(0, W), rnd.uniform(0, H * 0.8), rnd.uniform(0.8, 2.6)
+        dd.ellipse((x - r, y - r, x + r, y + r), fill=(255, 250, 240, rnd.randint(40, 130)))
+    bg.paste(dust, (0, 0), dust)
+    bg = Image.blend(bg, Image.effect_noise((W, H), 22).convert("RGB"), 0.045)  # плёночное зерно
 
     d = ImageDraw.Draw(bg, "RGBA")
     if arc_name:
-        t = "АРКАНА · " + arc_name.upper()
-        f = fit(d, t, 26, W - 200)
-        tw = d.textlength(t, font=f)
-        d.rounded_rectangle((48, 48, 48 + tw + 44, 98), 25, fill=(10, 14, 22, 150), outline=gold + (220,), width=2)
-        d.text((70, 73), t, font=f, fill=gold, anchor="lm")
+        spaced(d, (W / 2, 78), "АРКАНА  ·  " + arc_name.upper(), vfont("Montserrat.ttf", 22, 500), soft + (230,), 5, "m")
 
-    y = int(H * 0.60)
-    res = "ПОБЕДА" if win else "ПОРАЖЕНИЕ"
-    fr = font(118)
-    sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))  # свечение надписи
-    ImageDraw.Draw(sh).text((64, y), res, font=fr, fill=acc + (200,), anchor="ls")
-    sh = sh.filter(ImageFilter.GaussianBlur(22))
-    bg.paste(sh, (0, 0), sh)
+    # главное слово — со свечением
+    y = int(H * 0.585)
+    word = "ПОБЕДА" if win else "ПОРАЖЕНИЕ"
+    ft = vfont("Montserrat.ttf", 104 if win else 88, 250)
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    spaced(ImageDraw.Draw(glow), (W / 2, y), word, ft, tone + (190,), 22, "m")
+    glow = glow.filter(ImageFilter.GaussianBlur(26))
+    bg.paste(glow, (0, 0), glow)
     d = ImageDraw.Draw(bg, "RGBA")
-    d.text((64, y), res, font=fr, fill=acc, anchor="ls")
-    sub = f"{hero_name.upper()}  ·  {duration}"
-    d.text((68, y + 64), sub, font=fit(d, sub, 42, W - 140), fill=ice2, anchor="ls")
-    d.line((68, y + 96, 68 + 120, y + 96), fill=acc + (220,), width=4)
-    fk = font(92)
-    d.text((66, y + 196), kda, font=fk, fill=(255, 255, 255), anchor="ls")
-    d.text((76 + d.textlength(kda, font=fk) + 14, y + 196), "У / С / П", font=font(28, False), fill=(150, 185, 210), anchor="ls")
+    spaced(d, (W / 2, y), word, ft, white, 22, "m")
 
-    vy = y + 240
-    col = gold if verdict_kind == "top" else (255, 140, 140) if verdict_kind == "bot" else ice2
+    meta = f"{hero_name.upper()}   ·   {duration}"
+    spaced(d, (W / 2, y + 62), meta, vfont("Montserrat.ttf", 26, 500), soft, 7, "m")
+    d.line((W / 2 - 40, y + 104, W / 2 + 40, y + 104), fill=tone + (200,), width=2)
+    spaced(d, (W / 2, y + 196), kda.replace("/", " / "), vfont("Montserrat.ttf", 70, 300), white, 6, "m")
+
     head = {"top": "ЛУЧШИЙ В КОМАНДЕ", "bot": "ХУДШИЙ В КОМАНДЕ"}.get(verdict_kind, "МЕСТО В КОМАНДЕ")
-    d.rounded_rectangle((52, vy, W - 52, vy + 200), 40, fill=(8, 14, 24, 170), outline=col + (150,), width=2)
-    lx = 96
+    spaced(d, (W / 2, y + 290), head, vfont("Montserrat.ttf", 22, 500), dim, 8, "m")
+    lab = verdict_label if verdict_kind != "mid" else verdict_label
+    fl = vfont("Lora-Italic.ttf", 92, 500)
+    while d.textlength(lab, font=fl) > W - 160 and fl.size > 40:
+        fl = vfont("Lora-Italic.ttf", fl.size - 6, 500)
+    lg = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(lg).text((W / 2, y + 400), lab, font=fl, fill=tone + (170,), anchor="ms")
+    lg = lg.filter(ImageFilter.GaussianBlur(20))
+    bg.paste(lg, (0, 0), lg)
+    d = ImageDraw.Draw(bg, "RGBA")
+    d.text((W / 2, y + 400), lab, font=fl, fill=white, anchor="ms")
     if verdict_kind == "top":
-        star(d, 128, vy + 104, 46, gold)
-        lx = 200
-    lab = verdict_label.upper()
-    d.text((lx, vy + 74), head, font=font(28, False), fill=(185, 210, 228), anchor="ls")
-    d.text((lx, vy + 152), lab, font=fit(d, lab, 74, W - lx - 90), fill=col, anchor="ls")
-    d.text((W / 2, H - 44), "@DotaIntellectBot", font=font(32), fill=(140, 185, 215), anchor="ms")
+        star(d, W / 2, y + 440, 11, tone)
 
+    spaced(d, (W / 2, H - 46), "DOTA INTELLECT", vfont("Montserrat.ttf", 20, 500), dim, 10, "m")
     out = io.BytesIO()
-    bg.convert("RGB").save(out, "JPEG", quality=88, optimize=True, progressive=True)
+    bg.save(out, "JPEG", quality=90, optimize=True, progressive=True)
     return out.getvalue()
 
 
