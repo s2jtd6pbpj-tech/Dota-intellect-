@@ -640,7 +640,9 @@ async function onOD(request, url, env, ctx) {
     if (c && c.exp > now) return new Response(c.body, { headers: hdr('hit') });
   }
   if (limited(request, 'od', 30)) return new Response('slow', { status: 429, headers: CORS });
-  const r = await fetch('https://api.opendota.com/api/' + path, { headers: { 'User-Agent': 'dota-intellect' } });
+  // Ключ OpenDota (секрет OD_KEY), если появится: без него у общих адресов Cloudflare
+  // быстро кончается бесплатный дневной лимит
+  const r = await fetch('https://api.opendota.com/api/' + path + (env.OD_KEY ? '?api_key=' + encodeURIComponent(env.OD_KEY) : ''), { headers: { 'User-Agent': 'dota-intellect' } });
   const body = await r.text();
   if (r.ok && d && body.length < 1500000) {
     let ttl = 300e3;
