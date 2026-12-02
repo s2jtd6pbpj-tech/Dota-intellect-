@@ -8,8 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          mkdir -p r; i=0
-          while read u; do i=$((i+1)); n="r/$i_$(basename "$u")"; curl -sfL -A "Mozilla/5.0 DotaIntellect/1.0" "$u" -o "r/${i}_$(basename "$u")" && echo "ok $i $u" || echo "fail $u"; done < urls.txt
-          ls -la r
+          for h in cdn.cloudflare.steamstatic.com cdn.akamai.steamstatic.com steamcdn-a.akamaihd.net cdn.steamstatic.com; do echo "== $h"; curl -sI -H "Origin: https://s2jtd6pbpj-tech.github.io" "https://$h/apps/dota2/images/dota_react/heroes/nevermore.png" | grep -iE "^HTTP|access-control|content-type" ; done > cors.txt
+          cat cors.txt
           git config user.name bot; git config user.email bot@x
-          git add r; git commit -m data; git push
+          git add cors.txt; git commit -m data; git push
