@@ -1,0 +1,16 @@
+== cdn.cloudflare.steamstatic.com
+HTTP/2 200 
+content-type: image/png
+access-control-allow-origin: https://www.dota2.com
+== cdn.akamai.steamstatic.com
+HTTP/1.1 200 OK
+Content-Type: image/png
+Access-Control-Allow-Origin: https://www.dota2.com
+== steamcdn-a.akamaihd.net
+HTTP/2 200 
+content-type: image/png
+access-control-allow-origin: https://www.dota2.com
+== cdn.steamstatic.com
+HTTP/2 200 
+content-type: image/png
+access-control-allow-origin: https://www.dota2.com
