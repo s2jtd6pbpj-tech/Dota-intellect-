@@ -198,6 +198,8 @@ def render(short, hero_name, win, kda, duration, verdict_kind, verdict_label, se
     art = custom_art(short)
     if art is not None and short in ARCANA:
         arc_name = ARCANA[short]
+    if art is None:  # общие картинки для героев без своего арта
+        art = custom_art("_win" if win else "_lose")
     if art is None:
         art = hero_art(short)
     tone = dominant(art) if art is not None else (190, 190, 200)
