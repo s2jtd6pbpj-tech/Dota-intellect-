@@ -4,7 +4,8 @@
 проверяет в OpenDota последнюю игру каждого игрока и, если появилась новая,
 считает оценку (та же формула, что в приложении) и отправляет боту текст итога.
 
-Нужны секреты репозитория: WORKER_KEY (бот выдаёт командой /ghkey).
+Ключ не нужен: GitHub сам выдаёт подписанный токен (OIDC), бот проверяет, что он из этого репозитория.
+WORKER_KEY (из /ghkey) — запасной вариант.
 """
 import json, math, os, sys, time, urllib.request, urllib.error
 
@@ -111,10 +112,15 @@ def mmss(s):
 
 
 def main():
-    if not KEY:
-        print("Нет WORKER_KEY — итоги не настроены, пропускаю")
+    hdr = {"X-Key": KEY} if KEY else {}
+    u, t = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"), os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    if u and t:
+        tok = req(u + "&audience=dota-intellect", headers={"Authorization": "Bearer " + t})
+        if tok and tok.get("value"):
+            hdr["X-GH-OIDC"] = tok["value"]
+    if not hdr:
+        print("Нет ни токена GitHub, ни WORKER_KEY — пропускаю")
         return
-    hdr = {"X-Key": KEY}
     data = req(WORKER + "/gh/subs", headers=hdr)
     if not data or not data.get("ok"):
         print("Бот не отдал подписки (неверный ключ или старая версия бота)")

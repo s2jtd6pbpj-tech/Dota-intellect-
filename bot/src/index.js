@@ -28,7 +28,7 @@ const OWNER_HELP = `Команды владельца:
 /online — кто сейчас в приложении и как долго сидят
 /inbox — последние отзывы
 /errors — ошибки в приложении у пользователей
-/ghkey — ключ для GitHub (итоги после игр)
+/ghkey — запасной ключ для GitHub (обычно не нужен)
 /broadcast — рассылка всем пользователям
 
 Чтобы ответить на отзыв, ответьте (свайп влево) на уведомление о нём.`;
@@ -655,11 +655,35 @@ async function onSubState(request, env) {
   const s = await d.prepare(`SELECT acc, on_ FROM subs WHERE uid=?1`).bind(user.id).first();
   return J({ on: !!(s && s.on_), acc: s && s.acc });
 }
+// GitHub сам подтверждает, что запрос пришёл из нашего репозитория (подписанный токен
+// GitHub Actions, OIDC). Поэтому никакой ключ в настройки GitHub добавлять не нужно.
+const GH_REPO = 's2jtd6pbpj-tech/Dota-intellect-', GH_ISS = 'https://token.actions.githubusercontent.com';
+let ghJwks = null, ghJwksAt = 0;
+function b64u(s) { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return Uint8Array.from(atob(s), c => c.charCodeAt(0)); }
+async function ghOidc(tok) {
+  try {
+    if (!tok) return false;
+    const [h, p, sig] = tok.split('.');
+    const H = JSON.parse(new TextDecoder().decode(b64u(h))), P = JSON.parse(new TextDecoder().decode(b64u(p)));
+    const now = Date.now() / 1000;
+    if (H.alg !== 'RS256' || P.iss !== GH_ISS || P.aud !== 'dota-intellect' || P.repository !== GH_REPO
+      || P.ref !== 'refs/heads/main' || !(P.exp > now) || !(P.iat < now + 60)) return false;
+    if (!ghJwks || Date.now() - ghJwksAt > 36e5) {
+      ghJwks = (await (await fetch(GH_ISS + '/.well-known/jwks')).json()).keys; ghJwksAt = Date.now();
+    }
+    const jwk = ghJwks.find(k => k.kid === H.kid);
+    if (!jwk) { ghJwks = null; return false; }
+    const key = await crypto.subtle.importKey('jwk', { kty: 'RSA', n: jwk.n, e: jwk.e, alg: 'RS256', ext: true },
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    return await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64u(sig), new TextEncoder().encode(h + '.' + p));
+  } catch { return false; }
+}
 // Для GitHub Actions: список подписок и отправка итогов
 async function onGH(request, url, env) {
   const d = await db(env).catch(() => null);
   if (!d || !env.BOT_TOKEN) return J({ ok: false }, 503);
-  if (request.headers.get('X-Key') !== await ghKey(env)) return J({ ok: false }, 403);
+  const key = request.headers.get('X-Key');
+  if (!(key && key === await ghKey(env)) && !(await ghOidc(request.headers.get('X-GH-OIDC')))) return J({ ok: false }, 403);
   if (url.pathname === '/gh/subs') {
     const r = await d.prepare(`SELECT uid, acc, last, soft FROM subs WHERE on_=1 ORDER BY ts DESC LIMIT 2000`).all();
     return J({ ok: true, subs: r.results });
