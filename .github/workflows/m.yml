@@ -8,7 +8,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          for h in cdn.cloudflare.steamstatic.com cdn.akamai.steamstatic.com steamcdn-a.akamaihd.net cdn.steamstatic.com; do echo "== $h"; curl -sI -H "Origin: https://s2jtd6pbpj-tech.github.io" "https://$h/apps/dota2/images/dota_react/heroes/nevermore.png" | grep -iE "^HTTP|access-control|content-type" ; done > cors.txt
-          cat cors.txt
+          mkdir -p hh
+          for n in $(cat names.txt); do curl -sf "https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/$n.png" -o hh/$n.png || echo fail $n; done
+          ls hh | wc -l
           git config user.name bot; git config user.email bot@x
-          git add cors.txt; git commit -m data; git push
+          git add hh; git commit -m data; git push
