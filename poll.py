@@ -36,10 +36,12 @@ def req(url, data=None, headers=None, tries=3):
             if e.code in (400, 403, 404):
                 return None
             if k == tries - 1:
-                raise
-        except Exception:
+                print("запрос не удался:", url.split("?")[0][-60:], e.code)
+                return None
+        except Exception as e:
             if k == tries - 1:
-                raise
+                print("запрос не удался:", url.split("?")[0][-60:], e)
+                return None
         time.sleep(5 * (k + 1))
 
 
@@ -134,6 +136,9 @@ def main():
     subs = data["subs"]
     print("подписок:", len(subs))
     hl = od("heroes") or []
+    if not hl:
+        print("OpenDota сейчас не отвечает — пропускаю, следующая проверка через 20 минут")
+        return
     heroes = {h["id"]: h["localized_name"] for h in hl}
     shorts = {h["id"]: h.get("name", "").replace("npc_dota_hero_", "") for h in hl}
     out = []

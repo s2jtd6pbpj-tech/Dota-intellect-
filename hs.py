@@ -11,7 +11,14 @@ def get_json(url, data=None, headers=None):
     h = dict(UA)
     h.update(headers or {})
     req = urllib.request.Request(url, data=data, headers=h)
-    return json.load(urllib.request.urlopen(req, timeout=60))
+    for k in range(4):  # OpenDota иногда отвечает 429/5xx — пробуем ещё раз через паузу
+        try:
+            return json.load(urllib.request.urlopen(req, timeout=60))
+        except Exception as e:
+            if k == 3:
+                raise
+            print("повтор запроса:", url[-50:], e)
+            time.sleep(20 * (k + 1))
 
 
 # ---------- OpenDota: последние 7 дней (окно OpenDota) ----------
